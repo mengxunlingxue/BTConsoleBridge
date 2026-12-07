@@ -1,0 +1,79 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        A10000000000000000000001 = {
+            isa = PBXProject;
+            attributes = { LastUpgradeCheck = 1600; };
+            buildConfigurationList = A10000000000000000000002;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = zh_CN;
+            hasScannedForEncodings = 0;
+            knownRegions = (zh_CN, en, Base);
+            mainGroup = A10000000000000000000007;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (A10000000000000000000003);
+        };
+        A10000000000000000000002 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A10000000000000000000008, A10000000000000000000009);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        A10000000000000000000003 = {
+            isa = PBXLegacyTarget;
+            buildArgumentsString = "--xcode-app";
+            buildConfigurationList = A10000000000000000000004;
+            buildPhases = ();
+            buildToolPath = "$(PROJECT_DIR)/script/package.sh";
+            buildWorkingDirectory = "$(PROJECT_DIR)";
+            dependencies = ();
+            name = BTConsoleBridge;
+            passBuildSettingsInEnvironment = 1;
+            productName = BTConsoleBridge;
+        };
+        A10000000000000000000004 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A1000000000000000000000A, A1000000000000000000000B);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        A1000000000000000000000A = {
+            isa = XCBuildConfiguration;
+            buildSettings = {};
+            name = Debug;
+        };
+        A1000000000000000000000B = {
+            isa = XCBuildConfiguration;
+            buildSettings = {};
+            name = Release;
+        };
+        A10000000000000000000008 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; };
+            name = Debug;
+        };
+        A10000000000000000000009 = {
+            isa = XCBuildConfiguration;
+            buildSettings = { MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; };
+            name = Release;
+        };
+        A10000000000000000000007 = {
+            isa = PBXGroup;
+            children = (A10000000000000000000010, A10000000000000000000011, A10000000000000000000012, A10000000000000000000013, A10000000000000000000014, A10000000000000000000015, A10000000000000000000016, A10000000000000000000017);
+            sourceTree = "<group>";
+        };
+        A10000000000000000000010 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Package.swift; sourceTree = "<group>"; };
+        A10000000000000000000011 = { isa = PBXFileReference; lastKnownFileType = folder; path = App; sourceTree = "<group>"; };
+        A10000000000000000000012 = { isa = PBXFileReference; lastKnownFileType = folder; path = Agent; sourceTree = "<group>"; };
+        A10000000000000000000013 = { isa = PBXFileReference; lastKnownFileType = folder; path = Packages; sourceTree = "<group>"; };
+        A10000000000000000000014 = { isa = PBXFileReference; lastKnownFileType = folder; path = Tests; sourceTree = "<group>"; };
+        A10000000000000000000015 = { isa = PBXFileReference; lastKnownFileType = folder; path = Resources; sourceTree = "<group>"; };
+        A10000000000000000000016 = { isa = PBXFileReference; lastKnownFileType = folder; path = script; sourceTree = "<group>"; };
+        A10000000000000000000017 = { isa = PBXFileReference; lastKnownFileType = folder; path = Docs; sourceTree = "<group>"; };
+    };
+    rootObject = A10000000000000000000001;
+}

@@ -1,0 +1,24 @@
+name: Publish BTConsole Bridge
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: btconsole-releases
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref_type == 'tag'
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Verify assets and publish release
+        working-directory: BTConsoleBridge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          BTCONSOLE_UPDATE_PRIVATE_KEY: ${{ secrets.BTCONSOLE_UPDATE_PRIVATE_KEY }}
+        run: ./script/publish-github-release.sh

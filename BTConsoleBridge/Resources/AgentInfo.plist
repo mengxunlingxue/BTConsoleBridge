@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>com.btconsole.BTConsoleBridge.Agent</string>
+    <key>CFBundleName</key><string>BTConsole Bridge Service</string>
+    <key>CFBundleExecutable</key><string>BTConsoleAgent</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
+    <key>CFBundleVersion</key><string>21</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>连接已配置的传统蓝牙 Console 线，并在断线后恢复本机串口桥接。</string>
+</dict>
+</plist>
