@@ -28,6 +28,8 @@ public enum PairingChallenge: Equatable, Sendable {
 public struct ClassicBluetoothError: LocalizedError, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case authentication, unavailable, discovery, service, channel, timeout, cancelled, busy, invalidInput
+        /// The RFCOMM open stage timed out. Other stages keep `.timeout`.
+        case channelTimeout
     }
 
     public let kind: Kind
@@ -73,8 +75,53 @@ public final class ClassicBluetooth: NSObject, IOBluetoothDeviceInquiryDelegate,
     private var pendingQuestion: PairingChallenge?
     private var pairingDone: ((ClassicBluetoothError?) -> Void)?
     private var pairingTimeout: DispatchWorkItem?
+    private var connectNotification: IOBluetoothUserNotification?
+    private var disconnectNotifications: [IOBluetoothUserNotification] = []
+    private var connectionChanged: (() -> Void)?
 
     public override init() { super.init() }
+
+    /// Reports, on the main thread, each Classic device connecting or disconnecting anywhere in the system,
+    /// including a device that was just paired in System Settings. Needs prior Bluetooth authorization.
+    public func observeConnections(_ changed: @escaping () -> Void) -> Bool {
+        precondition(Thread.isMainThread)
+        guard CBManager.authorization == .allowedAlways else { return false }
+        if connectNotification == nil {
+            connectNotification = IOBluetoothDevice.register(forConnectNotifications: self,
+                                                             selector: #selector(deviceConnected(_:device:)))
+        }
+        guard connectNotification != nil else { return false }
+        connectionChanged = changed
+        return true
+    }
+
+    public func stopObservingConnections() {
+        precondition(Thread.isMainThread)
+        connectNotification?.unregister()
+        connectNotification = nil
+        for notification in disconnectNotifications { notification.unregister() }
+        disconnectNotifications.removeAll()
+        connectionChanged = nil
+    }
+
+    @objc private func deviceConnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        onBluetoothMain { [weak self] in
+            guard let self, self.connectNotification === notification else { return }
+            if let watch = device.register(forDisconnectNotification: self, selector: #selector(self.deviceDisconnected(_:device:))) {
+                self.disconnectNotifications.append(watch)
+            }
+            self.connectionChanged?()
+        }
+    }
+
+    @objc private func deviceDisconnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        onBluetoothMain { [weak self] in
+            guard let self, let index = self.disconnectNotifications.firstIndex(where: { $0 === notification }) else { return }
+            self.disconnectNotifications.remove(at: index)
+            notification.unregister()
+            self.connectionChanged?()
+        }
+    }
 
     public var poweredOn: Bool {
         precondition(Thread.isMainThread)

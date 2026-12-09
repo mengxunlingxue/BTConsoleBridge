@@ -21,6 +21,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         button.setAccessibilityLabel("BTConsole Bridge")
         button.target = self
         button.action = #selector(toggle)
+        // Each page shows only the notices of operations started on it.
+        navigation.pageChanged = { [weak model = self.model] in model?.notice = nil }
         let host = NSHostingController(rootView: BridgeMenu(model: model, navigation: navigation, forceQuit: forceQuit))
         host.sizingOptions = [.preferredContentSize]
         panel.contentViewController = host
@@ -181,6 +183,15 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         if model.state?.pairingAddress == nil, model.state?.scanning == false { model.run(Command(.scan)) }
     }
 
+    @objc private func quitKeepingService() {
+        guard model.canQuitKeepingService else {
+            model.quitKeepingService()  // Explains a pending pairing in the panel.
+            showPanel()
+            return
+        }
+        model.quitKeepingService()
+    }
+
     @objc private func stopAndQuit() {
         if model.needsShutdown { showPanel() }
         navigation.requestServiceStop(model, andQuit: true)
@@ -195,7 +206,10 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         scanItem.target = self
         scanItem.keyEquivalentModifierMask = [.command, .shift]
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "停止桥接服务并退出 BTConsole Bridge", action: #selector(stopAndQuit), keyEquivalent: "q").target = self
+        appMenu.addItem(withTitle: "退出（保持连接）", action: #selector(quitKeepingService), keyEquivalent: "q").target = self
+        let stopItem = appMenu.addItem(withTitle: "断开所有设备并退出", action: #selector(stopAndQuit), keyEquivalent: "q")
+        stopItem.target = self
+        stopItem.keyEquivalentModifierMask = [.command, .option]
         let edit = NSMenu(title: "编辑")
         menu.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
         for (name, action, key) in [("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"),

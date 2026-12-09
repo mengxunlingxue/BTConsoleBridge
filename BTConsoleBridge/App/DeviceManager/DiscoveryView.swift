@@ -222,28 +222,33 @@ struct DiscoveryView: View {
     @ViewBuilder private var pairingControls: some View {
         if let challenge = model.state?.challenge {
             VStack(alignment: .leading, spacing: 8) {
-                Label("蓝牙配对 · " + challenge.address, systemImage: "lock.open")
+                Label("蓝牙配对 · " + deviceLabel(challenge.address), systemImage: "lock.open")
                     .font(.headline)
+                if model.deviceName(for: challenge.address) != nil {
+                    Text(verbatim: challenge.address).font(.caption.monospaced()).foregroundStyle(.secondary)
+                }
                 switch challenge.kind {
                 case "pin":
                     SecureField("输入 Console 线的配对 PIN", text: $pin)
                         .onSubmit { sendPIN(challenge.address) }
                     HStack {
                         Button("提交 PIN") { sendPIN(challenge.address) }.disabled(!(1...16).contains(pin.utf8.count))
-                        Button("取消配对") { cancelPair(challenge.address) }
+                        Button("取消配对") { cancelPair(challenge.address) }.keyboardShortcut(.cancelAction)
                     }
                 case "confirm":
                     Text("请核对设备显示的验证码 " + formattedNumber(challenge.number))
                     HStack {
                         Button("一致，确认配对") { model.run(Command(.answerConfirmation, address: challenge.address, value: "true")) }
+                            .keyboardShortcut(.defaultAction)
                         Button("不一致，拒绝") { model.run(Command(.answerConfirmation, address: challenge.address, value: "false")) }
+                            .keyboardShortcut(.cancelAction)
                     }
                 case "display":
                     Text("请在设备上输入 " + formattedNumber(challenge.number)).font(.body.monospacedDigit())
-                    Button("取消配对") { cancelPair(challenge.address) }
+                    Button("取消配对") { cancelPair(challenge.address) }.keyboardShortcut(.cancelAction)
                 default:
                     Text("正在等待设备完成配对")
-                    Button("取消配对") { cancelPair(challenge.address) }
+                    Button("取消配对") { cancelPair(challenge.address) }.keyboardShortcut(.cancelAction)
                 }
             }
             .padding(12).frame(maxWidth: .infinity, alignment: .leading)
@@ -252,9 +257,9 @@ struct DiscoveryView: View {
         if let pending = model.state?.pairingAddress, model.state?.challenge == nil {
             HStack {
                 ProgressView().controlSize(.small)
-                Text("正在配对 · " + pending)
+                Text("正在配对 · " + deviceLabel(pending)).help(pending)
                 Spacer()
-                Button("取消配对") { cancelPair(pending) }
+                Button("取消配对") { cancelPair(pending) }.keyboardShortcut(.cancelAction)
             }
         }
     }
@@ -268,6 +273,10 @@ struct DiscoveryView: View {
     private func cancelPair(_ address: String) {
         pin = ""
         model.run(Command(.cancelPair, address: address))
+    }
+
+    private func deviceLabel(_ address: String) -> String {
+        model.deviceName(for: address) ?? address
     }
 
     private func formattedNumber(_ value: UInt32?) -> String {

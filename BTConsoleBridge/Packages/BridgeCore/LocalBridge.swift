@@ -47,11 +47,16 @@ public final class LocalBridge {
     private var ptyRetry = 1
     private var serviceGeneration: UInt64 = 0
     private var ptyGeneration: UInt64 = 0
+    private var discardReported = false
+    private let staleAfter: TimeInterval
     private static let capacity = 256 * 1024
 
+    /// In PTY mode, device output that no terminal reads within `staleAfter` seconds is dropped.
     public init(alias: String, port: UInt16, writer: BridgeInputMode = .tcp, directory: URL? = nil,
+                staleAfter: TimeInterval = 3,
                 onInput: @escaping (Data) -> Void, onError: @escaping (String) -> Void,
                 onStatusChange: @escaping () -> Void = {}) {
+        self.staleAfter = staleAfter
         self.alias = alias
         self.port = port
         self.writer = writer
@@ -81,6 +86,7 @@ public final class LocalBridge {
         guard started, online != value else { return }
         online = value
         inputPaused = false
+        discardReported = false
         disconnectClient()
         if writer == .pty {
             // Disconnect invalidates the previous session's handles. A terminal opened
@@ -144,13 +150,21 @@ public final class LocalBridge {
     private func openTerminal() throws {
         guard let link else { return }
         let generation = ptyGeneration
-        let endpoint = try PseudoTerminal(input: { [weak self] data in
+        let endpoint = try PseudoTerminal(staleAfter: staleAfter, input: { [weak self] data in
             guard let self, self.ptyGeneration == generation, self.online, self.writer == .pty else { return }
             self.onInput(data)
         }, fault: { [weak self] reason in
             guard let self, self.ptyGeneration == generation else { return }
             self.onError(reason)
             self.replaceTerminal()
+        }, discarded: { [weak self] reason in
+            // Journal once per connection: an unattended chatty device would otherwise log every few seconds.
+            guard let self, self.ptyGeneration == generation, !self.discardReported else { return }
+            self.discardReported = true
+            switch reason {
+            case .bufferFull: self.onError("虚拟串口输出缓冲区已满，已丢弃部分设备输出")
+            case .timeout: self.onError("虚拟串口接收队列已按超时设置清理")
+            }
         })
         try link.install(target: endpoint.target)
         pty = endpoint

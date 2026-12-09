@@ -277,6 +277,26 @@ private struct UpdateRecoveryChecks {
         precondition(service.events.isEmpty)
     }
 
+    @MainActor static func checkQuitDuringPairing() async throws {
+        let client = PollClient()
+        let model = BridgeModel(preferences: UserDefaults(suiteName: UUID().uuidString)!,
+                                service: Fixture(.enabled), client: client)
+        try await wait { model.isOnline }
+
+        let address = "00:11:22:33:44:55"
+        client.state.pairingAddress = address
+        client.state.challenge = PairChallenge(address: address, kind: "pin")
+        // Pairing started since the last snapshot. After an XPC interruption even that snapshot is lost.
+        for interrupted in [false, true] {
+            if interrupted { client.disconnected?() }
+            let previous = client.snapshots
+            model.quitKeepingService()
+            try await wait { !model.busy }
+            precondition(client.snapshots == previous + 1 && model.state?.challenge?.kind == "pin")
+            precondition(!model.skipAgentShutdownOnExit && model.notice?.contains("蓝牙配对") == true)
+        }
+    }
+
     @MainActor static func checkTerminalPreflight() async throws {
         let client = PollClient()
         let config = DeviceConfig(address: "00:11:22:33:44:55", name: "SPP", alias: "spp", port: 7001)
@@ -431,6 +451,8 @@ private struct UpdateRecoveryChecks {
             try await Fixture(failedSnapshots: [status]).check(first, status: status)
         }
         try await checkPolling()
+        try await checkQuitDuringPairing()
+        print("PASS: quitting rechecks pairing after stale snapshots and XPC interruptions")
         try await checkTerminalPreflight()
         try await checkDelayedLaunch()
         try await checkManagedInstall()

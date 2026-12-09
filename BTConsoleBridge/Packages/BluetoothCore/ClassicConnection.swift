@@ -24,6 +24,7 @@ public final class ClassicConnection: NSObject {
     private var serviceInspection: SPPInspection?
     private var deadline: DispatchTime?
     private var timeoutReason = ""
+    private var timeoutKind = ClassicBluetoothError.Kind.timeout
     private var received: ((Data) -> Void)?
     private var closed: ((ClassicBluetoothError?) -> Void)?
     private var completion: ((Result<ClassicConnection, ClassicBluetoothError>) -> Void)?
@@ -57,7 +58,7 @@ public final class ClassicConnection: NSObject {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.setEventHandler { [weak self] in
             guard let self, let deadline = self.deadline, .now() >= deadline else { return }
-            self.finish(.init(.timeout, self.timeoutReason))
+            self.finish(.init(self.timeoutKind, self.timeoutReason))
         }
         self.timer = timer
         timer.activate()
@@ -119,7 +120,7 @@ public final class ClassicConnection: NSObject {
     private func openChannel(_ id: BluetoothRFCOMMChannelID, on device: IOBluetoothDevice) {
         channelID = id
         state = .opening
-        armTimeout(Self.openStageTimeout, "RFCOMM 连接超时")
+        armTimeout(Self.openStageTimeout, "RFCOMM 连接超时", kind: .channelTimeout)
         let events = NativeChannelEvents.shared
         disconnectNotification = events.registerDisconnect(device, owner: self)
         let (result, opened) = events.open(device, channelID: id, owner: self)
@@ -235,10 +236,11 @@ public final class ClassicConnection: NSObject {
         }
     }
 
-    private func armTimeout(_ seconds: Int, _ reason: String) {
+    private func armTimeout(_ seconds: Int, _ reason: String, kind: ClassicBluetoothError.Kind = .timeout) {
         let when = DispatchTime.now() + .seconds(seconds)
         deadline = when
         timeoutReason = reason
+        timeoutKind = kind
         timer?.schedule(deadline: when)
     }
 

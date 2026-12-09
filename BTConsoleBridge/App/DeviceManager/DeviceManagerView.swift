@@ -20,6 +20,7 @@ struct DeviceManagerView: View {
                     Label("扫描设备", systemImage: "antenna.radiowaves.left.and.right")
                 }
                 .disabled(!model.isOnline || model.busy)
+                .help(scanUnavailableReason ?? "扫描附近的蓝牙 Console 线")
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
             Divider()
@@ -66,6 +67,13 @@ struct DeviceManagerView: View {
         .controlSize(.small)
     }
 
+    private var scanUnavailableReason: String? {
+        if !model.isOnline {
+            return model.needsServiceAction ? "请先在下方“" + model.startServiceTitle + "”，再扫描设备。" : "正在连接桥接服务，连接后即可扫描。"
+        }
+        return model.busy ? "正在处理其他操作，请稍候。" : nil
+    }
+
     private func bluetoothStatus(_ authorization: String) -> some View {
         let message: String
         switch authorization {
@@ -94,12 +102,12 @@ private struct DeviceRow: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 10) {
                         identity.frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
-                        primaryAction.fixedSize()
-                        deviceMenu
+                        primaryAction.fixedSize().disabled(model.busy)
+                        deviceMenu.disabled(model.busy)
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack { identity; Spacer(); deviceMenu }
-                        primaryAction
+                        HStack { identity; Spacer(); deviceMenu.disabled(model.busy) }
+                        primaryAction.disabled(model.busy)
                     }
                 }
                 if let issue = status.localIssue {
@@ -108,7 +116,7 @@ private struct DeviceRow: View {
                 }
                 if let message = connectionMessage {
                     Text(message).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
-                    if message.contains("RFCOMM 连接超时") {
+                    if rfcommTimedOut {
                         Text("请检查线材电源，并确认其他终端已释放连接。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -119,7 +127,6 @@ private struct DeviceRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)
         }
-        .disabled(model.busy)
     }
 
     private var identity: some View {
@@ -128,7 +135,9 @@ private struct DeviceRow: View {
                 .font(.headline).lineLimit(2).help(status.config.name)
             HStack(alignment: .firstTextBaseline, spacing: 5) {
                 Image(systemName: "circle.fill").font(.system(size: 6))
-                    .foregroundStyle(phaseColor(status.phase)).accessibilityHidden(true)
+                    .foregroundStyle(phaseColor(status.phase))
+                    .symbolEffect(.pulse, isActive: phaseInProgress(status.phase))
+                    .accessibilityHidden(true)
                 Text(phaseTitle(status.phase) + " · " + summary)
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -222,6 +231,12 @@ private struct DeviceRow: View {
         return nil
     }
 
+    /// Older agents send no failure kind, so fall back to their message text.
+    private var rfcommTimedOut: Bool {
+        if let kind = status.lastConnectionErrorKind { return kind == ConnectionFailureKind.rfcommTimeout }
+        return status.lastConnectionError?.contains("RFCOMM 连接超时") == true
+    }
+
     private var endpointStatus: String {
         guard let ready = status.localReady else { return "入口状态未知" }
         if !ready { return status.localIssue == nil ? "正在准备" : "入口不可用" }
@@ -284,9 +299,15 @@ func phaseTitle(_ phase: String) -> String {
 func phaseColor(_ phase: String) -> Color {
     switch phase {
     case "connected": return .green
-    case "needsPairing", "retrying", "error": return .orange
+    // Working toward a connection: blue, and pulsing, so it never reads as the grey "not connected".
+    case "connecting", "retrying", "waitingPower", "testing": return .blue
+    case "needsPairing", "error": return .orange
     default: return .secondary
     }
+}
+
+func phaseInProgress(_ phase: String) -> Bool {
+    ["connecting", "retrying", "waitingPower", "testing"].contains(phase)
 }
 
 private func formatBytes(_ count: UInt64) -> String {

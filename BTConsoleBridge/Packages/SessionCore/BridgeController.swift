@@ -7,10 +7,23 @@ import ConfigurationCore
 import DiagnosticsCore
 import Security
 
+protocol BluetoothDiscovery {
+    func observeConnections(_ changed: @escaping () -> Void) -> Bool
+    func stopObservingConnections()
+    func scan(found: @escaping (ClassicDevice) -> Void, completion: @escaping (ClassicBluetoothError?) -> Void)
+    func stopScan()
+    func inspectSPP(address: String, onDiagnostics: ((String) -> Void)?,
+                    completion: @escaping (Result<UInt8?, ClassicBluetoothError>) -> Void)
+    func cancelSPPInspection()
+}
+
+extension ClassicBluetooth: BluetoothDiscovery {}
+
 @MainActor public final class BridgeController {
     private let journal = EventJournal()
     private let store: ConfigurationStore
     private let bluetooth: ClassicBluetooth
+    private let discoveryRadio: BluetoothDiscovery
     private let access: BluetoothAccess
     private let controllerPoweredOn: () -> Bool
     private let pairedDevices: () -> [ClassicDevice]
@@ -28,6 +41,13 @@ import Security
     private var observers: [NSObjectProtocol] = []
     private var shuttingDown = false
     private var lastPairRefresh = Date.distantPast
+    private var watchingConnections = false
+    private var powerChecks: [DispatchWorkItem] = []
+    private var pairRefresh: DispatchWorkItem?
+    private var pairRefreshPending = false
+    /// Power and pairing changes arrive as system events. The timer only covers a missed event.
+    static let fallbackPollInterval: TimeInterval = 60
+    static let fallbackPairRefresh: TimeInterval = 300
     public var didRequestShutdown: (() -> Void)?
 
     public convenience init(store: ConfigurationStore = ConfigurationStore()) {
@@ -37,8 +57,10 @@ import Security
     }
 
     init(store: ConfigurationStore, access: BluetoothAccess, controllerPoweredOn: @escaping () -> Bool,
-         pairedDevices: @escaping () -> [ClassicDevice], bluetooth: ClassicBluetooth = ClassicBluetooth()) {
+         pairedDevices: @escaping () -> [ClassicDevice], bluetooth: ClassicBluetooth = ClassicBluetooth(),
+         discoveryRadio: BluetoothDiscovery? = nil) {
         self.bluetooth = bluetooth
+        self.discoveryRadio = discoveryRadio ?? bluetooth
         self.access = access
         self.controllerPoweredOn = controllerPoweredOn
         self.pairedDevices = pairedDevices
@@ -76,10 +98,18 @@ import Security
                 MainActor.assumeIsolated { self?.sleepChanged(false) }
             }
         ]
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updatePower() }
+        let timer = Timer(timeInterval: Self.fallbackPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.fallbackPoll() }
         }
-        access.observe { [weak self] in self?.updatePower() }
+        timer.tolerance = 10
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+        // CoreBluetooth reports authorization and radio power changes. IOBluetooth may publish the
+        // controller state a moment after CoreBluetooth, so look once more shortly afterwards.
+        access.observe { [weak self] in
+            self?.updatePower()
+            self?.schedulePowerChecks(after: [1.5])
+        }
         journal.record("桥接服务已启动")
     }
 
@@ -99,7 +129,8 @@ import Security
     private var reportURL: URL { store.file.deletingLastPathComponent().appendingPathComponent("latest-probe.json") }
 
     private func reloadPaired() {
-        guard powerOn, access.authorization == .allowedAlways else { return }
+        guard !shuttingDown, powerOn, access.authorization == .allowedAlways else { return }
+        pairRefreshPending = false
         discovery.refreshPaired(pairedDevices().map(Self.discoveryRow))
         lastPairRefresh = Date()
     }
@@ -113,23 +144,77 @@ import Security
     private func sleepChanged(_ sleeping: Bool) {
         asleep = sleeping
         updatePower()
+        // The controller can take several seconds to return after wake.
+        if !sleeping { schedulePowerChecks(after: [2, 6, 15]) }
     }
 
-    private func updatePower() {
+    private func schedulePowerChecks(after delays: [TimeInterval]) {
+        guard !shuttingDown else { return }
+        // Keep earlier wake rechecks; only forget items old enough to have run.
+        powerChecks = Array(powerChecks.suffix(6)) + delays.map { delay in
+            let check = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated { self?.updatePower() }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: check)
+            return check
+        }
+    }
+
+    func fallbackPoll() {
+        updatePower(retryConnectionWatch: true)
+        if powerOn, Date().timeIntervalSince(lastPairRefresh) > Self.fallbackPairRefresh { requestPairedRefresh() }
+    }
+
+    /// A device connecting or disconnecting often means pairing changed; coalesce bursts into one read.
+    private func connectionsChanged() {
+        guard !shuttingDown else { return }
+        pairRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.pairRefresh = nil
+                self?.requestPairedRefresh()
+            }
+        }
+        pairRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+
+    private func requestPairedRefresh() {
+        pairRefreshPending = true
+        refreshPairedWhenIdle()
+    }
+
+    private func refreshPairedWhenIdle() {
+        guard pairRefreshPending, pairRefresh == nil, discovery.activeScan == nil, discovery.inspectingAddress == nil else { return }
+        reloadPaired()
+    }
+
+    private func updatePower(retryConnectionWatch: Bool = false) {
         guard !shuttingDown else { return }
         let next = !asleep && access.authorization == .allowedAlways && controllerPoweredOn()
+        let becameAvailable = next && !powerOn
         if next != powerOn {
             powerOn = next
             for session in sessions.values { session.setPower(next) }
             if !next {
+                if watchingConnections {
+                    discoveryRadio.stopObservingConnections()
+                    watchingConnections = false
+                }
                 probe?.stop(reason: "睡眠或蓝牙已关闭，测试中止")
-                bluetooth.cancelSPPInspection()
-                bluetooth.stopScan()
+                discoveryRadio.cancelSPPInspection()
+                discoveryRadio.stopScan()
                 bluetooth.cancelPairing()
-            } else { reloadPaired() }
+            } else {
+                reloadPaired()
+            }
             journal.record(next ? "蓝牙控制器可用" : "等待唤醒或蓝牙开启")
         }
-        if next, discovery.activeScan == nil, discovery.inspectingAddress == nil, Date().timeIntervalSince(lastPairRefresh) > 30 { reloadPaired() }
+        if next, !watchingConnections, becameAvailable || retryConnectionWatch {
+            watchingConnections = discoveryRadio.observeConnections { [weak self] in
+                MainActor.assumeIsolated { self?.connectionsChanged() }
+            }
+        }
     }
 
     private func requireBluetooth() throws {
@@ -194,21 +279,22 @@ import Security
             }
             let scan = discovery.beginScan()
             reloadPaired()
-            bluetooth.scan(found: { [weak self] item in
+            discoveryRadio.scan(found: { [weak self] item in
                 self?.discovery.recordInquiry(Self.discoveryRow(item), scan: scan)
             }, completion: { [weak self] error in
                 self?.discovery.endScan(scan)
+                self?.refreshPairedWhenIdle()
                 if let error, error.kind != .cancelled { self?.journal.record(error.localizedDescription) }
             })
         case .stopScan:
-            if discovery.activeScan != nil { bluetooth.stopScan() }
+            if discovery.activeScan != nil { discoveryRadio.stopScan() }
         case .checkSPP: try inspectService(command)
         case .pair:
             try requireBluetooth()
             let id = try address(command)
             guard pairingAddress == nil, discovery.inspectingAddress == nil else { throw BridgeError("已有设备正在配对或检测服务") }
             guard probe?.report.address != id else { throw BridgeError("请先停止该设备的验证") }
-            bluetooth.stopScan()
+            discoveryRadio.stopScan()
             pairingAddress = id
             bluetooth.pair(address: id, challenge: { [weak self] question in
                 switch question {
@@ -312,7 +398,7 @@ import Security
             return
         }
         // The Bluetooth layer waits for inquiry completion before starting an SDP query.
-        bluetooth.inspectSPP(address: address, onDiagnostics: { [weak self] message in
+        discoveryRadio.inspectSPP(address: address, onDiagnostics: { [weak self] message in
             guard let self, self.discovery.isInspecting(address, id: id) else { return }
             self.journal.record(message, address: address)
         }) { [weak self] result in
@@ -337,6 +423,7 @@ import Security
     private func finishInspection(_ address: String, id: UUID, status: SPPStatus,
                                   channel: UInt8? = nil, detail: String? = nil) {
         guard let row = discovery.finishInspection(address, id: id, status: status, channel: channel, detail: detail) else { return }
+        refreshPairedWhenIdle()
         let result = row.rfcommChannel.map { "已确认 RFCOMM Channel \($0)" }
             ?? row.sppDetail ?? "尚未确认可用的 RFCOMM 通道"
         journal.record("串口服务检测 · " + result, address: address)
@@ -386,11 +473,16 @@ import Security
         guard !shuttingDown else { return }
         shuttingDown = true
         pollTimer?.invalidate()
+        for check in powerChecks { check.cancel() }
+        powerChecks.removeAll()
+        pairRefresh?.cancel()
+        pairRefresh = nil
+        if watchingConnections { discoveryRadio.stopObservingConnections() }
         for observer in observers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         observers.removeAll()
         probe?.stop(reason: "桥接服务已停止")
-        bluetooth.cancelSPPInspection()
-        bluetooth.stopScan()
+        discoveryRadio.cancelSPPInspection()
+        discoveryRadio.stopScan()
         bluetooth.cancelPairing()
         for session in sessions.values { session.stop() }
     }

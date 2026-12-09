@@ -7,6 +7,8 @@ import DiagnosticsCore
 struct RadioFailure: LocalizedError {
     var message: String
     var needsPairing = false
+    /// A `ConnectionFailureKind` value when the cause is known.
+    var kind: String?
     var errorDescription: String? { message }
 }
 
@@ -28,7 +30,8 @@ struct RadioFailure: LocalizedError {
     func resetAdapter() { bluetooth = ClassicBluetooth() }
 
     static func failure(_ error: ClassicBluetoothError) -> RadioFailure {
-        RadioFailure(message: error.localizedDescription, needsPairing: error.kind == .authentication)
+        RadioFailure(message: error.localizedDescription, needsPairing: error.kind == .authentication,
+                     kind: error.kind == .channelTimeout ? ConnectionFailureKind.rfcommTimeout : nil)
     }
 
     func open(_ address: String, received: @escaping (Data) -> Void, closed: @escaping (RadioFailure?) -> Void,
@@ -196,6 +199,7 @@ typealias PortBuilder = @MainActor (DeviceConfig, @escaping (Data) -> Void, @esc
     private func clearFailureHistory() {
         failures = 0
         status.lastConnectionError = nil
+        status.lastConnectionErrorKind = nil
         status.retryAttempt = nil
     }
 
@@ -245,6 +249,7 @@ typealias PortBuilder = @MainActor (DeviceConfig, @escaping (Data) -> Void, @esc
     private func failure(_ error: RadioFailure) {
         releaseRadio()
         status.lastConnectionError = error.message
+        status.lastConnectionErrorKind = error.kind
         if error.needsPairing { transition("needsPairing", error.message); return }
         guard status.desired, status.config.autoReconnect else { transition("error", error.message); return }
         failures += 1

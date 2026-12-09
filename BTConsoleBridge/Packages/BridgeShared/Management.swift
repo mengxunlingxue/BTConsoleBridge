@@ -110,6 +110,8 @@ public struct DeviceStatus: Codable {
     public var localReady: Bool?
     public var tcpClientAttached: Bool?
     public var lastConnectionError: String?
+    /// A `ConnectionFailureKind` value. Kept as a string so either side tolerates kinds it does not know.
+    public var lastConnectionErrorKind: String?
     public var retryAttempt: Int?
     public var detail: String?
     public var rx: UInt64 = 0
@@ -117,6 +119,12 @@ public struct DeviceStatus: Codable {
     public var channel: UInt8?
     public var desired = false
     public init(config: DeviceConfig) { self.config = config }
+}
+
+/// Machine-readable causes of a failed connection, so the UI never has to match message text.
+public enum ConnectionFailureKind {
+    /// The RFCOMM channel did not open in time: usually cable power, or another client still holds the link.
+    public static let rfcommTimeout = "rfcommTimeout"
 }
 
 public struct LogEntry: Codable {
@@ -161,7 +169,7 @@ public struct ServiceSnapshot: Codable {
     public var pairingAddress: String?
     public var challenge: PairChallenge?
     public var probe: ProbeReport?
-    public var version = "1.0.0"
+    public var version = "1.0.1"
     public init() {}
 }
 

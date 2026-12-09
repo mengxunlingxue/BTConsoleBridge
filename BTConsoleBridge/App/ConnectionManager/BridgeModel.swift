@@ -65,6 +65,13 @@ final class BridgeModel: ObservableObject {
         default: return nil
         }
     }
+    /// The configured name for an address, else the name seen in a scan. Nil when neither is known.
+    func deviceName(for address: String) -> String? {
+        let configured = state?.devices.first { $0.config.address.caseInsensitiveCompare(address) == .orderedSame }?.config.name
+        if let configured, !configured.isEmpty { return configured }
+        let found = state?.nearby.first { $0.address.caseInsensitiveCompare(address) == .orderedSame }?.name
+        return found?.isEmpty == false ? found : nil
+    }
     var activeCount: Int { state?.devices.filter { $0.phase == "connected" }.count ?? 0 }
     var needsServiceAction: Bool {
         !isOnline && !preparingUpdate && (registration != .enabled || suspended || serviceDetail != nil)
@@ -422,17 +429,24 @@ final class BridgeModel: ObservableObject {
         }
     }
 
-    var canQuitInterfaceOnly: Bool {
-        guard let state else { return false }
-        return !busy && state.pairingAddress == nil && state.challenge == nil
+    /// "Quit (keep connections)" and Command-Q: close the menu bar app and leave the bridge service running.
+    var canQuitKeepingService: Bool {
+        !busy && !preparingUpdate && state?.pairingAddress == nil && state?.challenge == nil
     }
 
-    func quitInterfaceOnly() {
-        guard canQuitInterfaceOnly else { return }
+    func quitKeepingService() {
+        guard canQuitKeepingService else {
+            if state?.pairingAddress != nil || state?.challenge != nil { notice = "请先完成或取消蓝牙配对，再退出。" }
+            return
+        }
         execute {
-            let current = try await self.exchange(Command(.snapshot)).state
-            guard current.pairingAddress == nil, current.challenge == nil else {
-                throw ServiceError("请先完成或取消蓝牙配对。")
+            // An interrupted XPC connection clears the cached snapshot while the agent may still be pairing.
+            if self.needsShutdown {
+                _ = try await self.exchange(Command(.snapshot))
+                guard let current = self.state else { throw ServiceError("与桥接服务的连接已中断，请稍后重试。") }
+                guard current.pairingAddress == nil, current.challenge == nil else {
+                    throw ServiceError("请先完成或取消蓝牙配对，再退出。")
+                }
             }
             self.skipAgentShutdownOnExit = true
             NSApp.terminate(nil)

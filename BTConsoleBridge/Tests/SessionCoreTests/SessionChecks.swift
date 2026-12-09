@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import CoreBluetooth
+import BluetoothCore
 import BridgeCore
 import BridgeShared
 import ConfigurationCore
@@ -24,6 +25,49 @@ private struct CheckFailure: Error, CustomStringConvertible {
     func set(_ authorization: CBManagerAuthorization) {
         self.authorization = authorization
         changed?()
+    }
+}
+
+private final class FakeDiscovery: BluetoothDiscovery {
+    var failNextRegistration = false
+    private(set) var registrationAttempts = 0
+    private(set) var connectionEvent: (() -> Void)?
+    private var scanCompletion: ((ClassicBluetoothError?) -> Void)?
+    private var inspectionCompletion: ((Result<UInt8?, ClassicBluetoothError>) -> Void)?
+
+    func observeConnections(_ changed: @escaping () -> Void) -> Bool {
+        registrationAttempts += 1
+        if failNextRegistration {
+            failNextRegistration = false
+            return false
+        }
+        connectionEvent = changed
+        return true
+    }
+
+    func stopObservingConnections() { connectionEvent = nil }
+
+    func scan(found: @escaping (ClassicDevice) -> Void, completion: @escaping (ClassicBluetoothError?) -> Void) {
+        scanCompletion = completion
+    }
+
+    func stopScan() {
+        let completion = scanCompletion
+        scanCompletion = nil
+        completion?(nil)
+    }
+
+    func inspectSPP(address: String, onDiagnostics: ((String) -> Void)?,
+                    completion: @escaping (Result<UInt8?, ClassicBluetoothError>) -> Void) {
+        inspectionCompletion = completion
+    }
+
+    func cancelSPPInspection() { completeInspection(channel: nil) }
+
+    func completeInspection(channel: UInt8?) {
+        let completion = inspectionCompletion
+        inspectionCompletion = nil
+        completion?(.success(channel))
     }
 }
 
@@ -204,8 +248,10 @@ private final class LoopbackClient {
         defer { session.stop() }
         session.configure(device)
         session.setDesired(true)
-        radio.links[0].opened(.failure(RadioFailure(message: "连接超时")))
+        radio.links[0].opened(.failure(RadioFailure(message: "连接超时", kind: ConnectionFailureKind.rfcommTimeout)))
         try check(session.status.phase == "retrying" && session.status.detail?.contains("1 秒后重试") == true, "retry not scheduled")
+        try check(session.currentStatus.lastConnectionErrorKind == ConnectionFailureKind.rfcommTimeout,
+                  "failure kind not reported with the status")
         device.autoReconnect = false
         session.configure(device)
         try check(session.status.phase == "error" && session.status.detail == "连接超时" &&
@@ -393,7 +439,7 @@ private final class LoopbackClient {
                 precondition(access.authorization == .allowedAlways, "read paired devices while unauthorized")
                 pairedReads += 1
                 return []
-            })
+            }, discoveryRadio: FakeDiscovery())
             defer { controller.stop() }
             func checkUnavailable(_ authorization: String) throws {
                 try controller.perform(Command(.snapshot))
@@ -423,6 +469,65 @@ private final class LoopbackClient {
                 try check((powerReads, pairedReads) == readsAtGrant, "revocation accessed Classic hardware")
             }
         }
+    }
+
+    static func runPairingEvents() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let access = FakeAccess(.notDetermined)
+        let radio = FakeDiscovery()
+        radio.failNextRegistration = true
+        let console = try JSONDecoder().decode(ClassicDevice.self, from:
+            Data(#"{"address":"01:23:45:67:89:AB","name":"Console","paired":true}"#.utf8))
+        var pairedReads = 0
+        let controller = BridgeController(store: ConfigurationStore(directory: directory), access: access,
+                                          controllerPoweredOn: { true }, pairedDevices: {
+            pairedReads += 1
+            return [console]
+        }, discoveryRadio: radio)
+        defer { controller.stop() }
+        try check(radio.registrationAttempts == 0, "watched Classic connections before authorization")
+        access.set(.allowedAlways)
+        try check(radio.registrationAttempts == 1 && pairedReads == 1, "power-on did not read pairing and try to watch connections")
+        for _ in 0..<3 { access.set(.allowedAlways) }
+        try check(radio.registrationAttempts == 1, "repeated power callbacks retried a failed subscription too early")
+        controller.fallbackPoll()
+        controller.fallbackPoll()
+        try check(radio.registrationAttempts == 2 && radio.connectionEvent != nil, "fallback did not recover the subscription exactly once")
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        try check(pairedReads == 1, "idle Agent re-read the paired list")
+        for _ in 0..<5 { radio.connectionEvent?() }
+        try await wait("connection event refreshes pairing") { pairedReads == 2 }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        try check(pairedReads == 2, "a burst of connection events was not coalesced")
+
+        // Starting an inquiry during the debounce window must not cancel the event.
+        radio.connectionEvent?()
+        try controller.perform(Command(.scan))
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        try check(pairedReads == 3, "read paired devices during an inquiry")
+        try controller.perform(Command(.stopScan))
+        try check(pairedReads == 4, "inquiry completion lost a deferred pairing event")
+
+        // An SDP query may start before the inquiry has finished stopping. Only the final
+        // completion may read the inventory, and only if a pairing refresh was requested.
+        try controller.perform(Command(.scan))
+        try controller.perform(Command(.checkSPP, address: console.address))
+        for _ in 0..<5 { radio.connectionEvent?() }
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        try controller.perform(Command(.stopScan))
+        try check(pairedReads == 5, "inquiry completion reloaded pairing during SDP")
+        radio.completeInspection(channel: 4)
+        try check(pairedReads == 6, "SDP completion lost or duplicated a deferred pairing event")
+        try controller.perform(Command(.checkSPP, address: console.address))
+        radio.completeInspection(channel: 4)
+        try check(pairedReads == 6, "SDP completion reloaded pairing without a pending event")
+        access.set(.denied)
+        try check(radio.connectionEvent == nil, "connection observer was retained after permission was revoked")
+        access.set(.allowedAlways)
+        try check(radio.registrationAttempts == 3 && radio.connectionEvent != nil, "connection observer was not restored")
+        controller.stop()
+        try check(radio.connectionEvent == nil, "shutdown left a connection observer registered")
     }
 
     static func runConfirmedShutdown() throws {
@@ -556,6 +661,7 @@ private final class LoopbackClient {
         try DiscoveryChecks.compatibility()
         try SessionChecks.runConfig()
         try SessionChecks.runAuthorization()
+        try await SessionChecks.runPairingEvents()
         try SessionChecks.runDeferredConnection()
         try SessionChecks.runConfirmedShutdown()
         try SessionChecks.runSession()
@@ -563,7 +669,7 @@ private final class LoopbackClient {
         try await SessionChecks.runProbe()
         try SessionChecks.runProbeDeadlines()
         try await SessionChecks.runDeviceIsolation()
-        print("PASS: configuration, Bluetooth authorization, recovery, backpressure, stale callbacks, probe evidence and deadlines, two-device loopback isolation, discovery evidence and compatibility")
+        print("PASS: configuration, Bluetooth authorization, event-driven pairing refresh, recovery, backpressure, stale callbacks, probe evidence and deadlines, two-device loopback isolation, discovery evidence and compatibility")
     }
 }
 #else
@@ -573,6 +679,7 @@ final class SessionCoreTests: XCTestCase {
     func testDiscoveryCompatibility() throws { try DiscoveryChecks.compatibility() }
     func testConfig() async throws { try await SessionChecks.runConfig() }
     func testAuthorization() async throws { try await SessionChecks.runAuthorization() }
+    func testPairingEvents() async throws { try await SessionChecks.runPairingEvents() }
     func testConfirmedShutdown() async throws { try await SessionChecks.runConfirmedShutdown() }
     func testDeferredConnection() async throws { try await SessionChecks.runDeferredConnection() }
     func testRecovery() async throws { try await SessionChecks.runSession() }

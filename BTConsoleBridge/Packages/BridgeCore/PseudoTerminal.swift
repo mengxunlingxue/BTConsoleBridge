@@ -133,6 +133,10 @@ final class DeviceLink {
 
 @MainActor
 final class PseudoTerminal {
+    enum OutputDiscard {
+        case bufferFull, timeout
+    }
+
     let target: String
     private let master: Descriptor
     // Darwin resets the line discipline when the last slave closes. Keep it raw across external opens.
@@ -144,11 +148,28 @@ final class PseudoTerminal {
     private var pending = Data()
     private let input: (Data) -> Void
     private let fault: (String) -> Void
+    private let discarded: (OutputDiscard) -> Void
+    private let staleAfter: TimeInterval
+    // Unread device output is watched only while some is queued, so an idle port costs nothing.
+    private var staleTimer: DispatchSourceTimer?
+    private var lastUnread = 0
+    private var writtenSinceCheck = 0
+    private var stalledSince: TimeInterval = 0
+    private var lastWriteTime: TimeInterval = 0
+    private var lastSlaveReadTime: Duration?
+    private var observedRead = false
     private static let capacity = 256 * 1024
+    // _IOR('f', 127, int). The macro is not imported into Swift.
+    private static let bytesUnread: UInt = 0x4004_667F
 
-    init(input: @escaping (Data) -> Void, fault: @escaping (String) -> Void) throws {
+    /// Device output that no terminal consumes for `staleAfter` seconds is dropped instead of being
+    /// replayed to the next opener or growing until the PTY has to be replaced.
+    init(staleAfter: TimeInterval = 3, input: @escaping (Data) -> Void, fault: @escaping (String) -> Void,
+         discarded: @escaping (OutputDiscard) -> Void = { _ in }) throws {
         self.input = input
         self.fault = fault
+        self.discarded = discarded
+        self.staleAfter = staleAfter
         var primary: Int32 = -1, replica: Int32 = -1
         guard openpty(&primary, &replica, nil, nil, nil) == 0 else { throw EndpointError.posix("openpty") }
         master = Descriptor(primary)
@@ -189,10 +210,12 @@ final class PseudoTerminal {
 
     func discardOfflineInput() -> Bool {
         // A terminal writes to the slave's output queue, which the bridge reads at the master.
-        tcflush(slave.value, TCOFLUSH) == 0
+        // Device output queued before this connection is equally stale.
+        tcflush(slave.value, TCIOFLUSH) == 0
     }
 
     func stop() {
+        stopStaleWatch()
         if inputPaused { reader?.resume(); inputPaused = false }
         reader?.cancel()
         reader = nil
@@ -204,6 +227,7 @@ final class PseudoTerminal {
     }
 
     deinit {
+        staleTimer?.cancel()
         if inputPaused { reader?.resume() }
         reader?.cancel()
         if !writerEnabled { writer?.resume() }
@@ -224,27 +248,120 @@ final class PseudoTerminal {
     }
 
     func send(_ data: Data) {
-        guard !data.isEmpty else { return }
-        guard data.count <= Self.capacity - pending.count else {
-            fault("PTY reader exceeded its buffer limit")
-            return
+        guard !data.isEmpty, reader != nil else { return }
+        if data.count > Self.capacity - pending.count {
+            // A terminal that keeps reading but falls behind loses the oldest bytes, like a
+            // hardware UART overrun, instead of losing its handle to a PTY replacement.
+            let excess = min(pending.count, data.count + pending.count - Self.capacity)
+            pending.removeFirst(excess)
+            let kept = data.suffix(Self.capacity - pending.count)
+            pending.append(kept)
+            discarded(.bufferFull)
+        } else {
+            pending.append(data)
         }
-        pending.append(data)
         flush()
     }
 
     private func flush() {
         while !pending.isEmpty {
             let count = pending.withUnsafeBytes { Darwin.write(master.value, $0.baseAddress, $0.count) }
-            if count > 0 { pending.removeFirst(count); continue }
+            if count > 0 {
+                pending.removeFirst(count)
+                writtenSinceCheck += count
+                lastWriteTime = ProcessInfo.processInfo.systemUptime
+                watchUnread()
+                continue
+            }
             if count < 0 && errno == EINTR { continue }
             if count < 0 && errno == EAGAIN {
                 if !writerEnabled { writerEnabled = true; writer?.resume() }
+                watchUnread()
                 return
             }
             fault(EndpointError.posix("write PTY").message)
             return
         }
         if writerEnabled { writerEnabled = false; writer?.suspend() }
+    }
+
+    private func slaveReadTime() -> Duration? {
+        var info = stat()
+        guard fstat(slave.value, &info) == 0 else { return nil }
+        return .seconds(info.st_atimespec.tv_sec) + .nanoseconds(info.st_atimespec.tv_nsec)
+    }
+
+    private func watchUnread() {
+        guard staleTimer == nil, reader != nil else { return }
+        lastUnread = 0
+        stalledSince = ProcessInfo.processInfo.systemUptime
+        lastSlaveReadTime = slaveReadTime()
+        observedRead = false
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + min(1, staleAfter / 3), leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.checkUnread() }
+        }
+        staleTimer = timer
+        timer.resume()
+    }
+
+    private func stopStaleWatch() {
+        staleTimer?.cancel()
+        staleTimer = nil
+        lastUnread = 0
+        writtenSinceCheck = 0
+    }
+
+    private func checkUnread() {
+        var count: Int32 = 0
+        var attributes = termios()
+        guard ioctl(slave.value, Self.bytesUnread, &count) == 0,
+              tcgetattr(slave.value, &attributes) == 0 else {
+            fault(EndpointError.posix("inspect PTY input queue").message)
+            return
+        }
+        let unread = Int(count)
+        let canonical = attributes.c_lflag & tcflag_t(ICANON) != 0
+        let noReadableOutput = unread == 0 && pending.isEmpty
+        if noReadableOutput && !canonical { stopStaleWatch(); return }
+
+        // In canonical mode FIONREAD excludes the unfinished line. Darwin devfs
+        // updates the slave's access time on read attempts, including nonblocking ones.
+        let now = ProcessInfo.processInfo.systemUptime
+        let progress: Bool
+        if canonical {
+            let access = slaveReadTime()
+            progress = access != nil && access != lastSlaveReadTime
+            lastSlaveReadTime = access
+        } else {
+            progress = lastUnread + writtenSinceCheck > unread
+        }
+        writtenSinceCheck = 0
+        lastUnread = unread
+        if progress {
+            stalledSince = now
+            observedRead = true
+        }
+        // If a canonical reader keeps polling an empty queue, finish this watch
+        // once even the most recent possible partial line is old enough to clear.
+        let hiddenLine = canonical && noReadableOutput
+        let expires = (hiddenLine ? min(stalledSince, lastWriteTime) : stalledSince) + staleAfter
+        if expires > now {
+            let remaining = expires - now
+            let delay = hiddenLine ? remaining : min(remaining, 1, staleAfter / 3)
+            staleTimer?.schedule(deadline: .now() + delay, leeway: .milliseconds(200))
+            return
+        }
+        guard tcflush(slave.value, TCIFLUSH) == 0 else {
+            fault(EndpointError.posix("flush PTY input queue").message)
+            return
+        }
+        pending.removeAll()
+        if writerEnabled { writerEnabled = false; writer?.suspend() }
+        stopStaleWatch()
+        // A complete canonical line may already have been consumed before the
+        // first sample. Only report a discard when we have evidence of a backlog.
+        if !hiddenLine || !observedRead { discarded(.timeout) }
     }
 }

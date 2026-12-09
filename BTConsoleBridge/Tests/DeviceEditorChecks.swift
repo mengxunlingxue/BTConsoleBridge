@@ -75,6 +75,20 @@ typealias ViewState<Value> = SwiftUI.State<Value>
         let tcp = try fresh.configurationForSave(existing: [newcomer])
         _ = try ConfigurationStore.validated(tcp, others: [newcomer])
         precondition(tcp.port == 8195 && tcp.alias == config.alias)
+
+        // Unsaved-change tracking and per-field problems drive the discard prompt and inline messages.
+        var tracked = DeviceEditDraft(config: config)
+        precondition(!tracked.hasChanges && tracked.issues(existing: [config, other]).isEmpty)
+        tracked.portText = "81730"
+        precondition(tracked.hasChanges && Set(tracked.issues(existing: [config, other]).keys) == [.port])
+        tracked.portText = String(config.port)
+        precondition(!tracked.hasChanges, "Restoring the original text still counted as a change")
+        tracked.retryText = "0"
+        precondition(tracked.issues(existing: [])[.retry] != nil)
+        tracked.config.autoReconnect = false
+        precondition(tracked.issues(existing: [])[.retry] == nil, "A disabled interval was still validated")
+        let saved = try tracked.configurationForSave(existing: [])
+        precondition(saved.maxRetrySeconds == config.maxRetrySeconds)
         print("PASS: PTY/TCP add and edit, per-mode conflicts, inactive presets and draft round-trips")
     }
 }

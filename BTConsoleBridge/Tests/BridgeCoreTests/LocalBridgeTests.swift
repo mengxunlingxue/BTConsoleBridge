@@ -134,6 +134,90 @@ private enum LocalBridgeChecks {
         try check(lstat(bridge.path, &info) != 0 && errno == ENOENT, "Stale PTY symlink after stop")
     }
 
+    static func runStaleOutput() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var errors = [String]()
+        let bridge = LocalBridge(alias: "unattended", port: 0, writer: .pty, directory: root, staleAfter: 0.3,
+                                 onInput: { _ in }, onError: { errors.append($0) })
+        try bridge.start()
+        defer { bridge.stop() }
+        bridge.setOnline(true)
+        let target = try FileManager.default.destinationOfSymbolicLink(atPath: bridge.path)
+        // More than the kernel queue and the bridge buffer together, with no terminal attached.
+        let chunk = Data(repeating: 0x41, count: 16 * 1024)
+        for _ in 0..<40 {
+            bridge.deliver(chunk)
+        }
+        try await wait("unread output to be dropped") { !errors.isEmpty }
+        // Let the last unread chunk age past the threshold as well.
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        try check(errors == ["虚拟串口输出缓冲区已满，已丢弃部分设备输出"], "unexpected PTY errors: \(errors)")
+        let current = try FileManager.default.destinationOfSymbolicLink(atPath: bridge.path)
+        try check(current == target, "unattended output replaced the PTY")
+        let fd = Darwin.open(bridge.path, O_RDWR | O_NOCTTY | O_NONBLOCK)
+        guard fd >= 0 else { throw Failure("open PTY after unattended output") }
+        defer { close(fd) }
+        try check(readAvailable(fd).isEmpty, "new terminal read stale device output")
+        let fresh = Data("fresh\r\n".utf8)
+        bridge.deliver(fresh)
+        var received = Data()
+        try await wait("fresh output after discard") {
+            received.append(readAvailable(fd))
+            return received.count >= fresh.count
+        }
+        try check(received == fresh, "fresh output was changed after discard")
+        // A terminal that keeps reading is never treated as stale, however long the session runs.
+        received = Data()
+        for index in 0..<20 {
+            bridge.deliver(Data([UInt8(index)]))
+            try await Task.sleep(nanoseconds: 50_000_000)
+            received.append(readAvailable(fd))
+        }
+        try await wait("attended output") {
+            received.append(readAvailable(fd))
+            return received.count == 20
+        }
+        try check(received == Data((0..<20).map { UInt8($0) }), "attended output was dropped")
+        try check(errors.count == 1, "discard notice repeated within one connection")
+    }
+
+    static func runCanonicalStaleOutput() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var notices = [String]()
+        let bridge = LocalBridge(alias: "canonical", port: 0, writer: .pty, directory: root, staleAfter: 0.3,
+                                 onInput: { _ in }, onError: { notices.append($0) })
+        try bridge.start()
+        defer { bridge.stop() }
+        bridge.setOnline(true)
+        let target = try FileManager.default.destinationOfSymbolicLink(atPath: bridge.path)
+        let old = Darwin.open(bridge.path, O_RDWR | O_NOCTTY | O_NONBLOCK)
+        guard old >= 0 else { throw Failure("open canonical PTY") }
+        var attributes = termios()
+        let gotAttributes = tcgetattr(old, &attributes)
+        attributes.c_lflag |= tcflag_t(ICANON)
+        let configured = gotAttributes == 0 && tcsetattr(old, TCSANOW, &attributes) == 0
+        close(old)
+        try check(configured, "enable canonical mode")
+
+        bridge.deliver(Data("old-prompt>".utf8))
+        try await wait("expire unterminated canonical output") { !notices.isEmpty }
+        try check(notices == ["虚拟串口接收队列已按超时设置清理"], "unexpected canonical notices: \(notices)")
+        let currentTarget = try FileManager.default.destinationOfSymbolicLink(atPath: bridge.path)
+        try check(currentTarget == target, "canonical cleanup replaced the PTY")
+        let reopened = Darwin.open(bridge.path, O_RDWR | O_NOCTTY | O_NONBLOCK)
+        guard reopened >= 0 else { throw Failure("reopen canonical PTY") }
+        defer { close(reopened) }
+        let fresh = Data("fresh-prompt>".utf8)
+        bridge.deliver(fresh)
+        try check(tcgetattr(reopened, &attributes) == 0 && attributes.c_lflag & tcflag_t(ICANON) != 0,
+                  "cleanup changed the client's line discipline")
+        cfmakeraw(&attributes)
+        try check(tcsetattr(reopened, TCSANOW, &attributes) == 0, "restore raw mode")
+        try check(readAvailable(reopened) == fresh, "reopened client received stale or missing prompt")
+    }
+
     static func runTCP() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -303,16 +387,20 @@ private enum LocalBridgeChecks {
         try recovered.start()
         recovered.stop()
         try await LocalBridgeChecks.runPTY()
+        try await LocalBridgeChecks.runStaleOutput()
+        try await LocalBridgeChecks.runCanonicalStaleOutput()
         try await LocalBridgeChecks.runTCP()
         try await LocalBridgeChecks.runPortConflict()
         try await LocalBridgeChecks.runDescriptorCycles()
         try LocalBridgeChecks.runSafety()
-        print("PASS: BridgeCore PTY, TCP, backpressure, alias ownership, conflict recovery, crash restart, 100 PTY descriptor cycles")
+        print("PASS: BridgeCore PTY, stale PTY output, TCP, backpressure, alias ownership, conflict recovery, crash restart, 100 PTY descriptor cycles")
     }
 }
 #else
 final class LocalBridgeTests: XCTestCase {
     func testPTY() async throws { try await LocalBridgeChecks.runPTY() }
+    func testStalePTYOutput() async throws { try await LocalBridgeChecks.runStaleOutput() }
+    func testCanonicalStaleOutput() async throws { try await LocalBridgeChecks.runCanonicalStaleOutput() }
     func testLoopbackTCP() async throws { try await LocalBridgeChecks.runTCP() }
     func testDescriptorCycles() async throws { try await LocalBridgeChecks.runDescriptorCycles() }
     func testPortRecovery() async throws { try await LocalBridgeChecks.runPortConflict() }

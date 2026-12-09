@@ -72,7 +72,7 @@ struct PanelFooter: View {
 }
 
 // Keep the native menu tree intact while SwiftUI refreshes the surrounding device status.
-// In particular, replacing the "Advanced" submenu would interrupt AppKit's hover tracking.
+// Rebuilding the menu while it is open would interrupt AppKit's hover tracking.
 private struct ServiceActionsMenu: NSViewRepresentable {
     @ObservedObject var model: BridgeModel
     let navigation: PanelNavigation
@@ -98,7 +98,10 @@ private struct ServiceActionsMenu: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSMenuDelegate {
         private enum Action: Int {
             case reconnect = 1, disconnect, stop, prepareUpdate, quitInterface, stopAndQuit, checkUpdates
+            case diagnostics, exportDiagnostics
         }
+
+        private static let stopAndQuitTitle = "断开所有设备并退出"
 
         var owner: ServiceActionsMenu
         init(_ owner: ServiceActionsMenu) { self.owner = owner }
@@ -116,22 +119,26 @@ private struct ServiceActionsMenu: NSViewRepresentable {
             add(.reconnect, "重新连接全部设备", to: menu)
             add(.disconnect, "断开全部设备", to: menu)
             menu.addItem(.separator())
-            add(.stop, "停止桥接服务", to: menu)
-            let advanced = NSMenu(title: "高级")
-            advanced.delegate = self
-            advanced.autoenablesItems = false
-            add(.prepareUpdate, "准备更新并退出…", to: advanced)
-            menu.addItem(withTitle: "高级", action: nil, keyEquivalent: "").submenu = advanced
+            add(.diagnostics, "诊断日志", to: menu)
+            add(.exportDiagnostics, "导出诊断报告…", to: menu)
             menu.addItem(.separator())
-            add(.quitInterface, "退出菜单栏应用，保持连接", to: menu)
-            add(.stopAndQuit, "停止桥接服务并退出 BTConsole Bridge", to: menu)
+            add(.stop, "停止桥接服务", to: menu)
+            add(.prepareUpdate, "准备更新并退出…", to: menu)
+            menu.addItem(.separator())
+            let quit = add(.quitInterface, "退出（保持连接）", to: menu, key: "q")
+            quit.toolTip = "关闭菜单栏应用，桥接服务和已连接的设备继续运行。"
+            let stopAndQuit = add(.stopAndQuit, Self.stopAndQuitTitle, to: menu, key: "q")
+            stopAndQuit.keyEquivalentModifierMask = [.command, .option]
+            stopAndQuit.toolTip = "停止桥接服务，断开所有设备，然后退出 BTConsole Bridge。"
             return menu
         }
 
-        private func add(_ action: Action, _ title: String, to menu: NSMenu) {
-            let item = menu.addItem(withTitle: title, action: #selector(selectAction(_:)), keyEquivalent: "")
+        @discardableResult
+        private func add(_ action: Action, _ title: String, to menu: NSMenu, key: String = "") -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: #selector(selectAction(_:)), keyEquivalent: key)
             item.target = self
             item.tag = action.rawValue
+            return item
         }
 
         func menuNeedsUpdate(_ menu: NSMenu) { refreshItems(in: menu) }
@@ -143,7 +150,7 @@ private struct ServiceActionsMenu: NSViewRepresentable {
                 let enabled = canPerform(action)
                 if item.isEnabled != enabled { item.isEnabled = enabled }
                 if action == .stop || action == .stopAndQuit {
-                    let title = action == .stop ? "停止桥接服务" : "停止桥接服务并退出 BTConsole Bridge"
+                    let title = action == .stop ? "停止桥接服务" : Self.stopAndQuitTitle
                     let current = title + (owner.model.needsStopConfirmation ? "…" : "")
                     if item.title != current { item.title = current }
                 }
@@ -154,11 +161,13 @@ private struct ServiceActionsMenu: NSViewRepresentable {
             let model = owner.model
             switch action {
             case .checkUpdates: return true
+            case .diagnostics: return model.state?.pairingAddress == nil
             case _ where model.busy: return false
+            case .exportDiagnostics: return model.isOnline
             case .reconnect: return model.state?.devices.isEmpty == false
             case .disconnect: return model.state?.devices.contains(where: \.desired) == true
             case .stop: return model.isOnline
-            case .quitInterface: return model.canQuitInterfaceOnly
+            case .quitInterface: return model.canQuitKeepingService
             case .prepareUpdate, .stopAndQuit: return true
             }
         }
@@ -174,7 +183,11 @@ private struct ServiceActionsMenu: NSViewRepresentable {
             case .disconnect: model.run(Command(.disconnectAll))
             case .stop: owner.navigation.requestServiceStop(model, andQuit: false)
             case .prepareUpdate: owner.navigation.push(.prepareUpdate)
-            case .quitInterface: model.quitInterfaceOnly()
+            case .diagnostics: owner.navigation.push(.diagnostics)
+            case .exportDiagnostics:
+                model.notice = nil
+                do { try DiagnosticExport.save(model) } catch { model.notice = error.localizedDescription }
+            case .quitInterface: model.quitKeepingService()
             case .stopAndQuit: owner.navigation.requestServiceStop(model, andQuit: true)
             }
         }

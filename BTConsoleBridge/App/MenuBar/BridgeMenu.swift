@@ -20,6 +20,15 @@ enum PanelDestination {
         case .quitFailure: return "未收到桥接服务的停止确认"
         }
     }
+
+    /// Pages whose local state (scan filter, form draft, probe options) must survive another page on top.
+    /// Other pages are rebuilt from the model, so they are unmounted while hidden.
+    var keepsStateWhileHidden: Bool {
+        switch self {
+        case .discovery, .editor, .probe: return true
+        default: return false
+        }
+    }
 }
 
 @MainActor
@@ -29,7 +38,15 @@ final class PanelNavigation: ObservableObject {
         let destination: PanelDestination
     }
 
-    @Published private(set) var entries = [Entry]()
+    @Published private(set) var entries = [Entry]() {
+        didSet {
+            // A notice belongs to the page that started the operation. Leaving that page clears it.
+            if entries.last?.id != oldValue.last?.id { pageChanged?() }
+        }
+    }
+    var pageChanged: (() -> Void)?
+    @Published private(set) var unsavedEntries = Set<UUID>()
+    @Published private(set) var discardPrompt: UUID?
     @Published private(set) var optionHeld = false
     func setOptionHeld(_ held: Bool) {
         if optionHeld != held { optionHeld = held }
@@ -47,11 +64,37 @@ final class PanelNavigation: ObservableObject {
     var isSoftwareUpdate: Bool { if case .softwareUpdate = entries.last?.destination { return true }; return false }
     func push(_ destination: PanelDestination) { entries.append(Entry(destination: destination)) }
     func back(from id: UUID) {
-        if entries.last?.id == id { entries.removeLast() }
+        guard entries.last?.id == id else { return }
+        forget(id)
+        entries.removeLast()
+    }
+
+    /// The back button and Esc on a page. An editor with changes asks before discarding them.
+    func requestBack(from id: UUID) {
+        guard entries.last?.id == id else { return }
+        if unsavedEntries.contains(id) {
+            discardPrompt = id
+        } else {
+            back(from: id)
+        }
+    }
+
+    func keepEditing() { discardPrompt = nil }
+
+    func setUnsavedChanges(_ unsaved: Bool, for id: UUID) {
+        guard entries.contains(where: { $0.id == id }) else { return }
+        if unsaved { unsavedEntries.insert(id) } else { unsavedEntries.remove(id) }
+        if !unsaved, discardPrompt == id { discardPrompt = nil }
+    }
+
+    private func forget(_ id: UUID) {
+        unsavedEntries.remove(id)
+        if discardPrompt == id { discardPrompt = nil }
     }
 
     func finishEditing(from id: UUID, addedDevice: Bool) {
         guard entries.last?.id == id else { return }
+        forget(id)
         entries.removeLast()
         if addedDevice, isDiscovery { entries.removeLast() }
     }
@@ -118,7 +161,7 @@ struct BridgeMenu: View {
                 ForEach(navigation.entries) { entry in
                     VStack(spacing: 0) {
                         HStack(spacing: 10) {
-                            Button { navigation.back(from: entry.id) } label: {
+                            Button { navigation.requestBack(from: entry.id) } label: {
                                 Label("返回", systemImage: "chevron.left")
                             }
                             .buttonStyle(.borderless)
@@ -127,7 +170,11 @@ struct BridgeMenu: View {
                             Spacer()
                         }.padding(.horizontal, 14).padding(.vertical, 11)
                         Divider()
-                        page(entry).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if entry.id == visibleID || entry.destination.keepsStateWhileHidden {
+                            page(entry).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            Spacer()
+                        }
                     }
                     .panelPageVisible(entry.id == visibleID)
                 }
@@ -153,9 +200,13 @@ struct BridgeMenu: View {
         case .discovery:
             DiscoveryView(model: model, navigate: navigation.push)
         case .editor(let config, let adding):
-            DeviceEditor(config: config, model: model, adding: adding) {
-                navigation.finishEditing(from: entry.id, addedDevice: adding)
-            }
+            DeviceEditor(config: config, model: model, adding: adding,
+                         confirmingDiscard: navigation.discardPrompt == entry.id,
+                         onBack: { navigation.finishEditing(from: entry.id, addedDevice: adding) },
+                         onCancel: { navigation.requestBack(from: entry.id) },
+                         onDiscard: back,
+                         onKeepEditing: navigation.keepEditing,
+                         onChangesUpdated: { navigation.setUnsavedChanges($0, for: entry.id) })
         case .settings:
             BridgeSettingsView(model: model, terminalApplications: navigation.terminalApplications)
         case .softwareUpdate:
@@ -196,8 +247,8 @@ struct BridgeMenu: View {
                 Text(notice).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
             HStack {
-                Button("取消", action: cancel)
-                Button(actionTitle, role: .destructive, action: action)
+                Button("取消", action: cancel).keyboardShortcut(.cancelAction)
+                Button(actionTitle, role: .destructive, action: action).keyboardShortcut(.defaultAction)
             }.disabled(model.busy)
             Spacer()
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
